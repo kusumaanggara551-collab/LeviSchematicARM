@@ -1,0 +1,14 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --target levischematic
+      - run: zip -j levischematic.levipack manifest.json "$(find build -name liblevischematic.so)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: levischematic
+          path: levischematic.levipack
