@@ -1,0 +1,6 @@
+{
+  "type": "preload-native",
+  "name": "LeviSchematic Mobile",
+  "entry": "liblevischematic.so",
+  "version": "0.2.0"
+}
