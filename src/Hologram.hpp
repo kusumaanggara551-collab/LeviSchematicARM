@@ -1,6 +1,7 @@
 #pragma once
 // World-space block outlines. Signatures, offsets and render approach are from
 // BedrockTools (MIT, Copyright (c) 2026 RadiantByte): github.com/QYCottage/BedrockTools
+#include <android/log.h>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -9,6 +10,9 @@
 #include <mutex>
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Signature.hpp>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ls::holo {
@@ -33,8 +37,114 @@ template <class T> T &field(void *base, size_t offset) {
   return *reinterpret_cast<T *>(static_cast<std::byte *>(base) + offset);
 }
 
+// Experimental ghost blocks: remember the block objects the game draws, then ask
+// the game to draw them again at the structure's positions during chunk builds.
+// Blocks are matched by outline color (a hash of the name, as in Mod.cpp).
+using Tess = bool (*)(void *, void *, const void *, const int *, unsigned long, const void *);
+using Build = void (*)(const void *, void *, bool, int, bool, const void *);
+inline uintptr_t tessAddress = 0, buildAddress = 0;
+inline Tess tessOriginal = nullptr;
+inline Build buildOriginal = nullptr;
+inline std::mutex learnMutex;
+inline std::unordered_map<uint32_t, const void *> learned; // color -> block
+inline std::atomic<unsigned> world{0};
+thread_local bool ghostsPending = false;
+
+inline uint32_t blockColor(const void *block) {
+  auto *type = *reinterpret_cast<char *const *>(static_cast<const char *>(block) + 0x68);
+  if (!type) return 0;
+  const char *hashed = type + 0x88 + 0x48;
+  const auto kind = *reinterpret_cast<const uint32_t *>(hashed + 0x20);
+  std::string_view name;
+  if (kind == 0) name = *reinterpret_cast<const std::string *>(hashed + 0x8);
+  else if (kind == 1) name = *reinterpret_cast<const std::string_view *>(hashed + 0x8);
+  else return 0;
+  if (name == "minecraft:air") return 0;
+  return 0xFF000000u | (uint32_t(std::hash<std::string_view>{}(name)) & 0x00FFFFFFu) | 0x00404040u;
+}
+
+inline void learn(const void *block) {
+  thread_local std::unordered_set<const void *> known;
+  thread_local unsigned generation = 0;
+  if (generation != world) { known.clear(); generation = world; }
+  if (!known.insert(block).second) return;
+  if (const uint32_t color = blockColor(block)) {
+    std::lock_guard g(learnMutex);
+    learned.emplace(color, block); // first variant seen wins
+  }
+}
+
+inline bool tessellate(void *self, void *tess, const void *block, const int *pos,
+                       unsigned long faces, const void *bits) {
+  if (block) learn(block);
+  if (ghostsPending && pos) {
+    ghostsPending = false; // once per 16x16x16 chunk build
+    std::shared_ptr<const Boxes> list;
+    { std::lock_guard g(mutex); list = boxes; }
+    if (list)
+      for (const auto &b : *list) {
+        if ((b.x >> 4) != (pos[0] >> 4) || (b.y >> 4) != (pos[1] >> 4) || (b.z >> 4) != (pos[2] >> 4))
+          continue;
+        const void *ghost = nullptr;
+        {
+          std::lock_guard g(learnMutex);
+          if (auto it = learned.find(b.color); it != learned.end()) ghost = it->second;
+        }
+        const int at[3] = {b.x, b.y, b.z};
+        if (ghost) tessOriginal(self, tess, ghost, at, 0x3F, nullptr);
+      }
+  }
+  return tessOriginal(self, tess, block, pos, faces, bits);
+}
+
+inline void build(const void *geometry, void *builder, bool leaves, int lighting, bool forExport,
+                  const void *capabilities) {
+  ghostsPending = !forExport;
+  buildOriginal(geometry, builder, leaves, lighting, forExport, capabilities);
+  ghostsPending = false;
+}
+
+inline void resolveGhost() {
+  if (!tessAddress) {
+    tessAddress = pl::memory::resolveSignature("? ? ? D5 F9 03 05 AA F4 03 04 AA 68 16 40 F9 FB 03 03 AA F5 03 00 AA F6 03 02 AA F7 03 01 AA", "libminecraftpe.so");
+    if (tessAddress) tessAddress -= 32;
+  }
+  if (!buildAddress) buildAddress = pl::memory::resolveSignature("? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 FD 03 00 91 F5 03 05 AA F6 03 04 2A F7 03 03 2A F4 03 01 AA F3 03 00 AA ? ? ? ? ? ? ? F9 E0 03 14 AA E1 03 13 AA E2 03 1F 2A", "libminecraftpe.so");
+}
+
+inline void installGhost() {
+  if (!tessAddress || !buildAddress) return;
+  auto hook = [](uintptr_t target, auto *detour, auto *originalOut) {
+    pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(target),
+                     reinterpret_cast<pl::memory::FuncPtr>(detour),
+                     reinterpret_cast<pl::memory::FuncPtr *>(originalOut));
+  };
+  if (!tessOriginal) hook(tessAddress, &tessellate, &tessOriginal);
+  if (tessOriginal && !buildOriginal) hook(buildAddress, &build, &buildOriginal);
+  __android_log_print(ANDROID_LOG_INFO, "LeviSchematic", "ghost hooks: block=%d chunk=%d",
+                      tessOriginal != nullptr, buildOriginal != nullptr);
+}
+
+inline void removeGhost() {
+  auto unhook = [](uintptr_t target, auto *detour) {
+    pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(target),
+                       reinterpret_cast<pl::memory::FuncPtr>(detour));
+  };
+  if (buildOriginal) unhook(buildAddress, &build);
+  if (tessOriginal) unhook(tessAddress, &tessellate);
+  buildOriginal = nullptr;
+  tessOriginal = nullptr;
+}
+
 inline void draw(void *levelRenderer, void *screen) {
   if (!levelRenderer || !screen) return;
+  static void *lastLevel = nullptr; // block objects may not survive a world change
+  if (levelRenderer != lastLevel) {
+    lastLevel = levelRenderer;
+    std::lock_guard g(learnMutex);
+    learned.clear();
+    ++world;
+  }
   void *player = field<void *>(levelRenderer, 0x440);
   if (!player) return;
   std::shared_ptr<const Boxes> list;
@@ -119,6 +229,7 @@ inline void render(void *levelRenderer, void *screen, void *view) {
 
 // Call early so other mods have not yet patched the functions. Safe to repeat.
 inline const char *resolve() {
+  resolveGhost(); // optional: outlines still work without it
   static const char *const patterns[5] = {
       "? ? ? D1 ? ? ? FD ? ? ? 6D ? ? ? 6D ? ? ? 6D ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 57 D0 3B D5 F3 03 00 AA",
       "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? 39 ? ? ? 39 08 01 09 2A",
@@ -137,6 +248,7 @@ inline const char *resolve() {
 }
 
 inline bool install() {
+  installGhost();
   if (!hooked)
     hooked = pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(address[0]),
                               reinterpret_cast<pl::memory::FuncPtr>(&render),
@@ -145,6 +257,7 @@ inline bool install() {
 }
 
 inline void remove() {
+  removeGhost();
   if (hooked)
     pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(address[0]),
                        reinterpret_cast<pl::memory::FuncPtr>(&render));
