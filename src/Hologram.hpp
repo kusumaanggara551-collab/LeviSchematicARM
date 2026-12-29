@@ -84,6 +84,30 @@ inline void draw(void *levelRenderer, void *screen) {
   }
   alignas(8) char data[0x58]{};
   reinterpret_cast<Mesh>(address[4])(screen, tess, material, data);
+
+  // Ghost faces: see-through quads drawn with the block selection overlay material.
+  auto *overlay = static_cast<std::byte *>(player) + 0x1030;
+  if (field<void *>(overlay, 0)) {
+    // Corner numbers per face; bit 0 = +X, bit 1 = +Y, bit 2 = +Z.
+    static const int faces[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1},
+                                    {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+    reinterpret_cast<Begin>(address[1])(tess, nullptr, 1, int(near.size()) * 48, 0); // 1 = quads
+    for (const auto &b : near) {
+      color(tess, ((b.color >> 16) & 255) / 255.0f, ((b.color >> 8) & 255) / 255.0f,
+            (b.color & 255) / 255.0f, 0.35f);
+      auto corner = [&](int c) {
+        vertex(tess, b.x - cam[0] + 0.05f + 0.9f * !!(c & 1), b.y - cam[1] + 0.05f + 0.9f * !!(c & 2),
+               b.z - cam[2] + 0.05f + 0.9f * !!(c & 4));
+      };
+      for (const auto &face : faces) {
+        for (int i = 0; i < 4; ++i) corner(face[i]);
+        for (int i = 3; i >= 0; --i) corner(face[i]); // both sides visible
+      }
+    }
+    alignas(8) char faceData[0x58]{};
+    reinterpret_cast<Mesh>(address[4])(screen, tess, overlay, faceData);
+  }
+
   std::memcpy(shader, saved, sizeof(saved));
   shader[0x10] = std::byte{1};
 }
