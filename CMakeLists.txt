@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(levischematic_mobile LANGUAGES CXX)
+project(levischematic_mobile LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
@@ -8,7 +8,8 @@ FetchContent_Declare(boost_pfr GIT_REPOSITORY https://github.com/boostorg/pfr.gi
 FetchContent_Declare(magic_enum GIT_REPOSITORY https://github.com/Neargye/magic_enum.git GIT_TAG v0.9.7)
 FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt.git GIT_TAG 11.2.0)
 FetchContent_MakeAvailable(nlohmann_json boost_pfr magic_enum fmt)
-FetchContent_Declare(preloader GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git GIT_TAG 0.2.3)
+# LLAM's own preloader fork, at the commit used by LLAM v1.7.8-m16.
+FetchContent_Declare(preloader GIT_REPOSITORY https://github.com/sang765/preloader-android.git GIT_TAG 00e606f02e57ea64f86c983d1df330fe7a8f328b)
 FetchContent_MakeAvailable(preloader)
 add_library(levischematic SHARED src/Mod.cpp)
 target_include_directories(levischematic PRIVATE ${preloader_SOURCE_DIR}/include)
