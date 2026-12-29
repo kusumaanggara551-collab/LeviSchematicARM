@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
+#include "Hologram.hpp"
 #include "Structure.hpp"
 
 namespace {
@@ -15,7 +17,9 @@ namespace mm = pl::modmenu;
 constexpr const char *kModule = "levischematic.hud";
 const char *const kButtons[][2] = {
     {"ls.up", "Y+"},     {"ls.down", "Y-"},    {"ls.pan_x", "X>"},
-    {"ls.pan_z", "Zv"},  {"ls.view", "View"},  {"ls.next", "File"}};
+    {"ls.pan_z", "Zv"},  {"ls.view", "View"},  {"ls.next", "File"},
+    {"ls.holo", "Holo"}, {"ls.place", "Place"}, {"ls.mode", "All/1"},
+    {"ls.axis", "Axis"}, {"ls.minus", "-"},     {"ls.plus", "+"}};
 
 class SchematicMod {
   ll::mod::NativeMod &self = *ll::mod::NativeMod::current();
@@ -26,7 +30,58 @@ class SchematicMod {
   int layer = 0, panX = 0, panZ = 0, page = 0;
   bool listView = false, shown = true;
   float scale = 1.0f;
-  std::string status;
+  std::string status, holoNote;
+  bool holoOn = false, oneLayer = false;
+  int origin[3] = {0, 0, 0}, axis = 0;
+
+  // Rebuilds the list of outlined blocks that the render thread draws.
+  void publish() {
+    std::shared_ptr<ls::holo::Boxes> list;
+    if (s && holoOn && shown) {
+      list = std::make_shared<ls::holo::Boxes>();
+      auto empty = [&](int x, int y, int z) {
+        return x < 0 || y < 0 || z < 0 || x >= s->sx || y >= s->sy || z >= s->sz || s->at(x, y, z) < 0;
+      };
+      for (int x = 0; x < s->sx; ++x)
+        for (int y = oneLayer ? layer : 0; y < (oneLayer ? layer + 1 : s->sy); ++y)
+          for (int z = 0; z < s->sz; ++z) {
+            if (empty(x, y, z)) continue;
+            // In full view, skip blocks buried on all six sides.
+            if (!oneLayer && !empty(x - 1, y, z) && !empty(x + 1, y, z) && !empty(x, y - 1, z) &&
+                !empty(x, y + 1, z) && !empty(x, y, z - 1) && !empty(x, y, z + 1))
+              continue;
+            list->push_back({origin[0] + x, origin[1] + y, origin[2] + z, colorOf(s->names[s->at(x, y, z)])});
+          }
+    }
+    std::lock_guard g(ls::holo::mutex);
+    ls::holo::boxes = std::move(list);
+  }
+
+  // Puts the structure's lowest corner at the player's feet (first person).
+  bool place() {
+    std::lock_guard g(ls::holo::mutex);
+    if (!ls::holo::seen) return false;
+    origin[0] = int(std::floor(ls::holo::camera[0]));
+    origin[1] = int(std::floor(ls::holo::camera[1] - 1.6f));
+    origin[2] = int(std::floor(ls::holo::camera[2]));
+    return true;
+  }
+
+  void holoPress(std::string_view id) {
+    if (id == "ls.holo") {
+      if (const char *missing = ls::holo::resolve()) holoNote = std::string("Not found: ") + missing;
+      else if (!ls::holo::install()) holoNote = "Render hook failed";
+      else {
+        holoOn = !holoOn;
+        holoNote = holoOn ? "Holo on: tap Place" : "Holo off";
+      }
+    } else if (id == "ls.place") {
+      holoNote = place() ? "Placed" : "Turn Holo on inside a world first";
+    } else if (id == "ls.mode") oneLayer = !oneLayer;
+    else if (id == "ls.axis") axis = (axis + 1) % 3;
+    else if (id == "ls.plus") ++origin[axis];
+    else if (id == "ls.minus") --origin[axis];
+  }
 
   void open() {
     s.reset();
@@ -68,7 +123,9 @@ class SchematicMod {
       out.push_back({.type = mm::DrawCommandType::RectFilled, .x = x * k, .y = y * k, .w = w * k, .h = h * k, .color = c});
     };
     if (shown) {
-      rect(20, 80, 420, 520, 0xB0000000);
+      rect(20, 80, 420, 580, 0xB0000000);
+      text(30, 610, holoNote + (oneLayer ? " | 1 layer" : " | all") + " | axis " + "XYZ"[axis]);
+      text(30, 634, "At " + std::to_string(origin[0]) + " " + std::to_string(origin[1]) + " " + std::to_string(origin[2]));
       text(30, 90, status);
       if (s && listView) {
         std::vector<std::pair<int, std::string>> m;
@@ -105,6 +162,7 @@ class SchematicMod {
 
   void press(std::string_view id) {
     std::lock_guard<std::recursive_mutex> g(lock);
+    holoPress(id);
     if (id == "ls.next") { ++file; open(); }
     else if (id == "ls.view") listView = !listView;
     else if (s) {
@@ -113,6 +171,7 @@ class SchematicMod {
       else if (id == "ls.pan_x") { if (listView) ++page; else panX = panX + 24 < s->sx ? panX + 24 : 0; }
       else if (id == "ls.pan_z") panZ = panZ + 24 < s->sz ? panZ + 24 : 0;
     }
+    publish();
     draw();
   }
 
@@ -120,6 +179,7 @@ public:
   bool load() {
     std::error_code ec;
     fs::create_directories(self.getDataDir(), ec);
+    ls::holo::resolve(); // early, before other mods hook the game
     return !ec;
   }
   bool enable() {
@@ -131,6 +191,7 @@ public:
                   .onToggle([this](std::string_view, bool on) {
                     std::lock_guard<std::recursive_mutex> g2(lock);
                     shown = on;
+                    publish();
                     draw();
                   })
                   .config("scale", "HUD size", mm::ConfigType::SliderFloat, "1.0", "0.5", "2.0")
@@ -156,9 +217,14 @@ public:
   bool disable() {
     for (auto &b : kButtons) mm::unregisterButton(b[0]);
     mm::unregisterModule(kModule);
+    std::lock_guard g(ls::holo::mutex);
+    ls::holo::boxes.reset();
     return true;
   }
-  bool unload() { return disable(); }
+  bool unload() {
+    ls::holo::remove();
+    return disable();
+  }
 };
 
 SchematicMod &theMod() {
